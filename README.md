@@ -122,6 +122,10 @@ Real project optimization example (timelines created via the [maven-timeline-ext
 
 <img src="doc/timelines_compared.png" alt="Timelines" width="752"/>
 
+[//]: # (https://lists.apache.org/thread.html/5mnpsmpjpntbp5f556tgzwyyjgx1jkfj)
+This project also [inspired](https://www.mail-archive.com/dev@maven.apache.org/msg138807.html) the Maven 4 new 
+`concurrent` builder [optimization](https://github.com/apache/maven/pull/14193) of the critical path.
+
 Join discussion:
 * discussed in the [Maven Developer Mailing List](https://lists.apache.org/thread/m8yd6zk3pb2k1ptyy5fs97mykzlzof3w)
 * share your experience and submit [issue](https://github.com/maven-turbo-reactor/maven-turbo-builder/issues)
