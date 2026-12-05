@@ -110,10 +110,10 @@ public class TurboBuilder implements Builder {
             ProjectBuildList segmentProjectBuilds = projectBuilds.getByTaskSegment(taskSegment);
             Map<MavenProject, ProjectSegment> projectBuildMap = projectBuilds.selectSegment(taskSegment);
             try {
-                ConcurrencyDependencyGraph analyzer =
+                ConcurrencyDependencyGraph buildGraph =
                     new ConcurrencyDependencyGraph(segmentProjectBuilds, session.getProjectDependencyGraph());
                 multiThreadedProjectTaskSegmentBuild(
-                    analyzer, reactorContext, session, service, taskSegment, projectBuildMap);
+                    buildGraph, reactorContext, session, service, taskSegment, projectBuildMap);
                 if (reactorContext.getReactorBuildStatus().isHalted()) {
                     break;
                 }
@@ -128,7 +128,7 @@ public class TurboBuilder implements Builder {
     }
 
     private void multiThreadedProjectTaskSegmentBuild(
-        ConcurrencyDependencyGraph analyzer,
+        ConcurrencyDependencyGraph buildGraph,
         ReactorContext reactorContext,
         MavenSession rootSession,
         SignalingExecutorCompletionService service,
@@ -141,7 +141,7 @@ public class TurboBuilder implements Builder {
         // collect all submitted tasks to join them at the end
         List<Future<MavenProject>> tasks = new ArrayList<>();
         // schedule independent projects
-        for (MavenProject mavenProject : analyzer.getRootSchedulableBuilds()) {
+        for (MavenProject mavenProject : buildGraph.getRootSchedulableBuilds()) {
             ProjectSegment projectSegment = projectBuildList.get(mavenProject);
             logger.debug("Scheduling: {}", projectSegment.getProject());
             Callable<MavenProject> cb = createBuildCallable(
@@ -156,7 +156,7 @@ public class TurboBuilder implements Builder {
         // turboWaitFullUpstream projects, which wait until all upstream dependencies (incl. transitive) are completed
         Map<MavenProject, List<MavenProject>> waitingProjects = new LinkedHashMap<>();
         // for each signaled or completed project
-        while (completedProjects.size() < analyzer.getNumberOfBuilds()) {
+        while (completedProjects.size() < buildGraph.getNumberOfBuilds()) {
             try {
                 ProjectEvent event = service.takeEvent();
                 if (reactorContext.getReactorBuildStatus().isHalted()) {
@@ -166,9 +166,9 @@ public class TurboBuilder implements Builder {
                 List<MavenProject> newItemsThatCanBeBuilt = new ArrayList<>();
                 if (event.isCompleted()) {
                     completedProjects.add(event.getProject());
-                } else if (analyzer.getNumberOfBuilds() > 1) {
+                } else if (buildGraph.getNumberOfBuilds() > 1) {
                     // MNG-6170: Only schedule other modules from reactor if we have more modules to build than one.
-                    for (MavenProject mavenProject : analyzer.markAsFinished(event.getProject())) {
+                    for (MavenProject mavenProject : buildGraph.markAsFinished(event.getProject())) {
                         if (isWaitFullUpstream(rootSession, mavenProject)) {
                             logger.debug("Waiting for full completion of upstream dependencies: {}", mavenProject);
                             waitingProjects.put(mavenProject, rootSession.getProjectDependencyGraph()
