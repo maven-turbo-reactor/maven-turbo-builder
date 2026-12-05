@@ -107,13 +107,8 @@ public class TurboBuilder implements Builder {
         SignalingExecutorCompletionService service = new SignalingExecutorCompletionService(executor);
 
         for (TaskSegment taskSegment : taskSegments) {
-            ProjectBuildList segmentProjectBuilds = projectBuilds.getByTaskSegment(taskSegment);
-            Map<MavenProject, ProjectSegment> projectBuildMap = projectBuilds.selectSegment(taskSegment);
             try {
-                ConcurrencyDependencyGraph buildGraph =
-                    new ConcurrencyDependencyGraph(segmentProjectBuilds, session.getProjectDependencyGraph());
-                multiThreadedProjectTaskSegmentBuild(
-                    buildGraph, reactorContext, session, service, taskSegment, projectBuildMap);
+                multiThreadedProjectTaskSegmentBuild(projectBuilds, reactorContext, session, service, taskSegment);
                 if (reactorContext.getReactorBuildStatus().isHalted()) {
                     break;
                 }
@@ -128,13 +123,17 @@ public class TurboBuilder implements Builder {
     }
 
     private void multiThreadedProjectTaskSegmentBuild(
-        ConcurrencyDependencyGraph buildGraph,
+        ProjectBuildList projectBuilds,
         ReactorContext reactorContext,
         MavenSession rootSession,
         SignalingExecutorCompletionService service,
-        TaskSegment taskSegment,
-        Map<MavenProject, ProjectSegment> projectBuildMap
+        TaskSegment taskSegment
     ) {
+        ProjectBuildList segmentProjectBuilds = projectBuilds.getByTaskSegment(taskSegment);
+        Map<MavenProject, ProjectSegment> projectBuildMap = projectBuilds.selectSegment(taskSegment);
+        ConcurrencyDependencyGraph buildGraph =
+            new ConcurrencyDependencyGraph(segmentProjectBuilds, rootSession.getProjectDependencyGraph());
+
         // gather artifactIds which are not unique so that the respective thread names can be extended with the groupId
         Set<String> duplicateArtifactIds = gatherDuplicateArtifactIds(projectBuildMap.keySet());
 
@@ -236,7 +235,7 @@ public class TurboBuilder implements Builder {
             try {
                 CurrentProjectExecution.doWithCurrentProject(projectBuild.getSession(), project, () ->
                     lifecycleModuleBuilder.buildProject(projectBuild.getSession(), rootSession, reactorContext,
-                            project, taskSegment));
+                        project, taskSegment));
 
                 return projectBuild.getProject();
             } finally {
