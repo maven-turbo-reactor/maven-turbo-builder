@@ -133,16 +133,16 @@ public class TurboBuilder implements Builder {
         MavenSession rootSession,
         SignalingExecutorCompletionService service,
         TaskSegment taskSegment,
-        Map<MavenProject, ProjectSegment> projectBuildList
+        Map<MavenProject, ProjectSegment> projectBuildMap
     ) {
         // gather artifactIds which are not unique so that the respective thread names can be extended with the groupId
-        Set<String> duplicateArtifactIds = gatherDuplicateArtifactIds(projectBuildList.keySet());
+        Set<String> duplicateArtifactIds = gatherDuplicateArtifactIds(projectBuildMap.keySet());
 
         // collect all submitted tasks to join them at the end
         List<Future<MavenProject>> tasks = new ArrayList<>();
         // schedule independent projects
         for (MavenProject mavenProject : buildGraph.getRootSchedulableBuilds()) {
-            ProjectSegment projectSegment = projectBuildList.get(mavenProject);
+            ProjectSegment projectSegment = projectBuildMap.get(mavenProject);
             logger.debug("Scheduling: {}", projectSegment.getProject());
             Callable<MavenProject> cb = createBuildCallable(
                 rootSession, projectSegment, reactorContext, taskSegment, duplicateArtifactIds);
@@ -188,7 +188,7 @@ public class TurboBuilder implements Builder {
                 }
 
                 for (MavenProject mavenProject : newItemsThatCanBeBuilt) {
-                    ProjectSegment scheduledDependent = projectBuildList.get(mavenProject);
+                    ProjectSegment scheduledDependent = projectBuildMap.get(mavenProject);
                     logger.debug("Scheduling: {}", scheduledDependent);
                     Callable<MavenProject> cb = createBuildCallable(
                         rootSession,
