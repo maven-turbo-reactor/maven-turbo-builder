@@ -15,9 +15,6 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
-import java.util.concurrent.PriorityBlockingQueue;
-import java.util.concurrent.RunnableFuture;
-import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import javax.inject.Inject;
 import javax.inject.Named;
@@ -101,13 +98,7 @@ public class TurboBuilder implements Builder {
             segment.getSession().setParallel(parallel);
         }
         // executor supporting task ordering, prioritize building modules that have more downstream dependencies
-        ExecutorService executor = new ThreadPoolExecutor(nThreads, nThreads, 0L, TimeUnit.MILLISECONDS,
-            new PriorityBlockingQueue<>(), new BuildThreadFactory()) {
-            @Override
-            protected <T> RunnableFuture<T> newTaskFor(Callable<T> callable) {
-                return new OrderedFutureTask<>((OrderedCallable<T>) callable);
-            }
-        };
+        ExecutorService executor = OrderedExecutorUtils.newFixedOrderedThreadPool(nThreads, new BuildThreadFactory());
         SignalingExecutorCompletionService service = new SignalingExecutorCompletionService(executor);
         TurboBuilderConfig config = TurboBuilderConfig.fromSession(session);
         if (config.isLoadDepsAhead()) {
