@@ -4,11 +4,16 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
+import java.util.Set;
+import java.util.stream.Collectors;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -24,6 +29,17 @@ import org.apache.maven.lifecycle.internal.ReactorContext;
 import org.apache.maven.lifecycle.internal.TaskSegment;
 import org.apache.maven.model.Dependency;
 import org.apache.maven.project.MavenProject;
+import org.eclipse.aether.DefaultRepositorySystemSession;
+import org.eclipse.aether.RepositorySystem;
+import org.eclipse.aether.artifact.DefaultArtifact;
+import org.eclipse.aether.collection.CollectRequest;
+import org.eclipse.aether.collection.CollectResult;
+import org.eclipse.aether.graph.DefaultDependencyNode;
+import org.eclipse.aether.repository.LocalArtifactRequest;
+import org.eclipse.aether.repository.LocalArtifactResult;
+import org.eclipse.aether.repository.LocalRepositoryManager;
+import org.eclipse.aether.resolution.ArtifactRequest;
+import org.eclipse.aether.resolution.ArtifactResult;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -37,7 +53,176 @@ class TurboBuilderTest {
     private final List<String> events = Collections.synchronizedList(new ArrayList<>());
     private final Map<String, CountDownLatch> latches = new ConcurrentHashMap<>();
     private final Map<MavenProject, ProjectBuild> builds = new HashMap<>();
+    // artifactIds of each resolveArtifacts batch
+    private final List<List<String>> prefetchBatches = Collections.synchronizedList(new ArrayList<>());
+    // artifactIds available in the local repository
+    private final Set<String> localArtifacts = ConcurrentHashMap.newKeySet();
+    // transitive dependencies (coordinates) of remote dependencies by artifactId
+    private final Map<String, List<String>> transitiveDependencies = new ConcurrentHashMap<>();
+    private String connectorThreads;
+    // behaviour of the prefetch of a module by its remote dependency artifactId, default: success
+    private final Map<String, Prefetch> prefetches = new ConcurrentHashMap<>();
     private ReactorBuildStatus reactorBuildStatus;
+    private boolean loadDepsAhead;
+    private String loadDepsAheadThreads;
+
+    @Test
+    public void shouldPrefetchDependenciesAheadOfBuild() throws Exception {
+        loadDepsAhead = true;
+        var core = project("core");
+        var app = project("app", core);
+        addRemoteDependency(app, "app-lib");
+        var report = project("report", app);
+        addRemoteDependency(report, "report-lib");
+        builds.put(core, project -> {
+            // the prefetch iterates the graph independently of the build: even report (two steps ahead) is loaded
+            // while core is being built
+            await("prefetch:report-lib");
+            signal(project);
+        });
+
+        var result = build(List.of(core, app, report));
+
+        assertEquals(List.of(), result.getExceptions());
+        // reactor modules are excluded from the collection, core has no remote dependencies to prefetch
+        assertOrder("start:core", "prefetch:app-lib", "prefetch:report-lib", "end:core");
+        assertEquals(List.of(List.of("app-lib"), List.of("report-lib")), prefetchBatches);
+    }
+
+    @Test
+    public void shouldPrefetchOnlyMissingRemoteArtifacts() throws Exception {
+        loadDepsAhead = true;
+        var core = project("core");
+        var app = project("app", core);
+        addRemoteDependency(app, "app-lib");
+        addRemoteDependency(app, "local-lib");
+        localArtifacts.add("local-lib");
+        // reactor module reached via a remote dependency, and a reactor artifactId with another version
+        transitiveDependencies.put("app-lib", List.of("com.example:core:1.0", "com.example:core:0.9",
+            "org.example:transitive-lib:1.0"));
+        builds.put(core, project -> {
+            await("resolved:app-lib");
+            await("resolved:core");
+            await("resolved:transitive-lib");
+            signal(project);
+        });
+
+        var result = build(List.of(core, app));
+
+        assertEquals(List.of(), result.getExceptions());
+        assertEquals(1, prefetchBatches.size(), events::toString);
+        assertEquals(Set.of("app-lib", "core", "transitive-lib"), Set.copyOf(prefetchBatches.get(0)));
+        assertEquals(3, prefetchBatches.get(0).size(), "core:0.9 only, core:1.0 is a reactor module");
+    }
+
+    @Test
+    public void shouldPrefetchInConnectorSizedBatches() throws Exception {
+        loadDepsAhead = true;
+        connectorThreads = "2";
+        var core = project("core");
+        var app = project("app", core);
+        addRemoteDependency(app, "lib1");
+        addRemoteDependency(app, "lib2");
+        addRemoteDependency(app, "lib3");
+        builds.put(core, project -> {
+            await("resolved:lib1");
+            await("resolved:lib2");
+            await("resolved:lib3");
+            signal(project);
+        });
+
+        var result = build(List.of(core, app));
+
+        assertEquals(List.of(), result.getExceptions());
+        assertEquals(List.of(2, 1), prefetchBatches.stream().map(List::size).collect(Collectors.toList()),
+            events::toString);
+    }
+
+    @Test
+    public void shouldContinuePrefetchingAfterPrefetchFailure() throws Exception {
+        loadDepsAhead = true;
+        var core = project("core");
+        var app = project("app", core);
+        addRemoteDependency(app, "app-lib");
+        var report = project("report", app);
+        addRemoteDependency(report, "report-lib");
+        prefetches.put("app-lib", () -> {
+            throw new IllegalStateException("app-lib is not available");
+        });
+        builds.put(core, project -> {
+            await("prefetch:report-lib");
+            signal(project);
+        });
+
+        var result = build(List.of(core, app, report));
+
+        // the regular dependency resolution of the module reports the failure, not the prefetch
+        assertEquals(List.of(), result.getExceptions());
+        assertOrder("prefetch:app-lib", "prefetch:report-lib", "end:report");
+    }
+
+    @Test
+    public void shouldCancelPrefetchingOnBuildFailure() throws Exception {
+        loadDepsAhead = true;
+        var core = project("core");
+        var app = project("app", core);
+        addRemoteDependency(app, "app-lib");
+        var report = project("report", app);
+        addRemoteDependency(report, "report-lib");
+        prefetches.put("app-lib", () -> {
+            try {
+                new CountDownLatch(1).await();
+            } catch (InterruptedException e) {
+                record("interrupted:app-lib");
+                throw e;
+            }
+        });
+        builds.put(core, project -> {
+            await("prefetch:app-lib");
+            throw new IllegalStateException("core failure");
+        });
+
+        var result = build(List.of(core, app, report));
+
+        assertEquals(1, result.getExceptions().size());
+        await("interrupted:app-lib");
+        assertAbsent("prefetch:report-lib");
+    }
+
+    @Test
+    public void shouldPrefetchDependenciesInParallel() throws Exception {
+        loadDepsAhead = true;
+        loadDepsAheadThreads = "2";
+        var core = project("core");
+        var app1 = project("app1", core);
+        addRemoteDependency(app1, "app1-lib");
+        var app2 = project("app2", core);
+        addRemoteDependency(app2, "app2-lib");
+        // each prefetch completes only when the other one is started
+        prefetches.put("app1-lib", () -> await("prefetch:app2-lib"));
+        prefetches.put("app2-lib", () -> await("prefetch:app1-lib"));
+        builds.put(core, project -> {
+            await("prefetched:app1-lib");
+            await("prefetched:app2-lib");
+            signal(project);
+        });
+
+        var result = build(List.of(core, app1, app2));
+
+        assertEquals(List.of(), result.getExceptions());
+    }
+
+    @Test
+    public void shouldNotPrefetchDependenciesByDefault() throws Exception {
+        var core = project("core");
+        var app = project("app", core);
+
+        var result = build(List.of(core, app));
+
+        assertEquals(List.of(), result.getExceptions());
+        assertOrder("end:core", "end:app");
+        assertTrue(prefetchBatches.isEmpty());
+    }
 
     @Test
     public void shouldScheduleWaitingProjectAfterFullUpstreamCompletion() throws Exception {
@@ -149,8 +334,31 @@ class TurboBuilderTest {
     private DefaultMavenExecutionResult build(List<MavenProject> projects) throws Exception {
         var request = new DefaultMavenExecutionRequest();
         request.setDegreeOfConcurrency(4);
+        var userProperties = new Properties();
+        if (loadDepsAhead) {
+            userProperties.setProperty("turboLoadDepsAhead", "true");
+        }
+        if (loadDepsAheadThreads != null) {
+            userProperties.setProperty("turboLoadDepsAheadThreads", loadDepsAheadThreads);
+        }
+        request.setUserProperties(userProperties);
         var result = new DefaultMavenExecutionResult();
-        var session = new MavenSession(null, null, request, result);
+        var repositorySession = new DefaultRepositorySystemSession(h -> false);
+        repositorySession.setLocalRepositoryManager((LocalRepositoryManager) Proxy.newProxyInstance(
+            getClass().getClassLoader(), new Class<?>[]{LocalRepositoryManager.class}, (proxy, method, args) -> {
+                if (!method.getName().equals("find") || !(args[1] instanceof LocalArtifactRequest)) {
+                    throw new UnsupportedOperationException(method.toString());
+                }
+                var localArtifactRequest = (LocalArtifactRequest) args[1];
+                var localArtifactResult = new LocalArtifactResult(localArtifactRequest);
+                localArtifactResult.setAvailable(
+                    localArtifacts.contains(localArtifactRequest.getArtifact().getArtifactId()));
+                return localArtifactResult;
+            }));
+        if (connectorThreads != null) {
+            repositorySession.setConfigProperty("aether.connector.basic.threads", connectorThreads);
+        }
+        var session = new MavenSession(null, repositorySession, request, result);
         session.setProjects(projects);
         var graph = new DefaultProjectDependencyGraph(projects);
         session.setProjectDependencyGraph(graph);
@@ -187,9 +395,49 @@ class TurboBuilderTest {
             }
         };
 
-        new TurboBuilder(lifecycleModuleBuilder).build(session, reactorContext,
+        var repositorySystem = (RepositorySystem) Proxy.newProxyInstance(getClass().getClassLoader(),
+            new Class<?>[]{RepositorySystem.class}, (proxy, method, args) -> {
+                switch (method.getName()) {
+                    case "collectDependencies":
+                        return collectDependencies((CollectRequest) args[1]);
+                    case "resolveArtifacts":
+                        return resolveArtifacts((Collection<ArtifactRequest>) args[1]);
+                    default:
+                        throw new UnsupportedOperationException(method.toString());
+                }
+            });
+
+        new TurboBuilder(lifecycleModuleBuilder, repositorySystem).build(session, reactorContext,
             new ProjectBuildList(projectSegments), List.of(taskSegment), reactorBuildStatus);
         return result;
+    }
+
+    private CollectResult collectDependencies(CollectRequest collectRequest) {
+        var root = new DefaultDependencyNode((org.eclipse.aether.artifact.Artifact) null);
+        for (var dependency : collectRequest.getDependencies()) {
+            var node = new DefaultDependencyNode(dependency);
+            for (String coords : transitiveDependencies.getOrDefault(dependency.getArtifact().getArtifactId(),
+                List.of())) {
+                node.getChildren().add(node(coords));
+            }
+            root.getChildren().add(node);
+        }
+        return new CollectResult(collectRequest).setRoot(root);
+    }
+
+    private List<ArtifactResult> resolveArtifacts(Collection<ArtifactRequest> artifactRequests)
+        throws InterruptedException {
+        var artifactIds = artifactRequests.stream()
+            .map(artifactRequest -> artifactRequest.getArtifact().getArtifactId())
+            .collect(Collectors.toList());
+        prefetchBatches.add(artifactIds);
+        String key = String.join(",", artifactIds);
+        record("prefetch:" + key);
+        prefetches.getOrDefault(key, () -> {
+        }).run();
+        record("prefetched:" + key);
+        artifactIds.forEach(artifactId -> record("resolved:" + artifactId));
+        return artifactRequests.stream().map(ArtifactResult::new).collect(Collectors.toList());
     }
 
     private static MavenProject project(String artifactId, MavenProject... dependencies) {
@@ -205,6 +453,18 @@ class TurboBuilderTest {
             project.getModel().addDependency(modelDependency);
         }
         return project;
+    }
+
+    private static void addRemoteDependency(MavenProject project, String artifactId) {
+        var modelDependency = new Dependency();
+        modelDependency.setGroupId("org.example");
+        modelDependency.setArtifactId(artifactId);
+        modelDependency.setVersion("1.0");
+        project.getModel().addDependency(modelDependency);
+    }
+
+    private static DefaultDependencyNode node(String coords) {
+        return new DefaultDependencyNode(new org.eclipse.aether.graph.Dependency(new DefaultArtifact(coords), "compile"));
     }
 
     private static MavenProject waitingProject(String artifactId, MavenProject... dependencies) {
@@ -245,6 +505,11 @@ class TurboBuilderTest {
                 + ", events: " + actualEvents);
             previousIndex = index;
         }
+    }
+
+    @FunctionalInterface
+    private interface Prefetch {
+        void run() throws InterruptedException;
     }
 
     @FunctionalInterface

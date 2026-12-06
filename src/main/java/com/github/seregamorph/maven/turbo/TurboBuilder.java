@@ -33,6 +33,7 @@ import org.apache.maven.lifecycle.internal.TaskSegment;
 import org.apache.maven.lifecycle.internal.builder.Builder;
 import org.apache.maven.lifecycle.internal.builder.multithreaded.ConcurrencyDependencyGraph;
 import org.apache.maven.project.MavenProject;
+import org.eclipse.aether.RepositorySystem;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -55,12 +56,15 @@ public class TurboBuilder implements Builder {
     public static final String BUILDER_TURBO = "turbo";
 
     private final LifecycleModuleBuilder lifecycleModuleBuilder;
+    private final RepositorySystem repositorySystem;
 
     @Inject
     public TurboBuilder(
-        LifecycleModuleBuilder lifecycleModuleBuilder
+        LifecycleModuleBuilder lifecycleModuleBuilder,
+        RepositorySystem repositorySystem
     ) {
         this.lifecycleModuleBuilder = lifecycleModuleBuilder;
+        this.repositorySystem = repositorySystem;
     }
 
     static boolean isTurboBuilder(MavenSession session) {
@@ -105,10 +109,16 @@ public class TurboBuilder implements Builder {
             }
         };
         SignalingExecutorCompletionService service = new SignalingExecutorCompletionService(executor);
+        TurboBuilderConfig config = TurboBuilderConfig.fromSession(session);
+        if (config.isLoadDepsAhead()) {
+            logger.info("TurboBuilder will load remote dependencies of modules ahead using {} threads",
+                config.getLoadDepsAheadThreads());
+        }
 
         for (TaskSegment taskSegment : taskSegments) {
             try {
-                multiThreadedProjectTaskSegmentBuild(projectBuilds, reactorContext, session, service, taskSegment);
+                multiThreadedProjectTaskSegmentBuild(
+                    projectBuilds, reactorContext, session, service, taskSegment, config);
                 if (reactorContext.getReactorBuildStatus().isHalted()) {
                     break;
                 }
@@ -127,13 +137,41 @@ public class TurboBuilder implements Builder {
         ReactorContext reactorContext,
         MavenSession rootSession,
         SignalingExecutorCompletionService service,
-        TaskSegment taskSegment
+        TaskSegment taskSegment,
+        TurboBuilderConfig config
     ) {
         ProjectBuildList segmentProjectBuilds = projectBuilds.getByTaskSegment(taskSegment);
         Map<MavenProject, ProjectSegment> projectBuildMap = projectBuilds.selectSegment(taskSegment);
         ConcurrencyDependencyGraph buildGraph =
             new ConcurrencyDependencyGraph(segmentProjectBuilds, rootSession.getProjectDependencyGraph());
+        DependencyPrefetcher prefetcher = null;
+        if (config.isLoadDepsAhead()) {
+            // the same graph iterated independently in the prefetcher executor
+            ConcurrencyDependencyGraph loadDepsAheadGraph =
+                new ConcurrencyDependencyGraph(segmentProjectBuilds, rootSession.getProjectDependencyGraph());
+            prefetcher = new DependencyPrefetcher(repositorySystem, rootSession.getProjects(), loadDepsAheadGraph,
+                projectBuildMap, config.getLoadDepsAheadThreads());
+        }
+        try {
+            buildTaskSegment(rootSession, reactorContext, service, taskSegment, projectBuildMap, buildGraph,
+                prefetcher);
+        } finally {
+            // stop loading dependencies ahead as soon as the build of the segment is completed or failed
+            if (prefetcher != null) {
+                prefetcher.cancel();
+            }
+        }
+    }
 
+    private void buildTaskSegment(
+        MavenSession rootSession,
+        ReactorContext reactorContext,
+        SignalingExecutorCompletionService service,
+        TaskSegment taskSegment,
+        Map<MavenProject, ProjectSegment> projectBuildMap,
+        ConcurrencyDependencyGraph buildGraph,
+        /*@Nullable*/ DependencyPrefetcher prefetcher
+    ) {
         // gather artifactIds which are not unique so that the respective thread names can be extended with the groupId
         Set<String> duplicateArtifactIds = gatherDuplicateArtifactIds(projectBuildMap.keySet());
 
@@ -144,11 +182,14 @@ public class TurboBuilder implements Builder {
             ProjectSegment projectSegment = projectBuildMap.get(mavenProject);
             logger.debug("Scheduling: {}", projectSegment.getProject());
             Callable<MavenProject> cb = createBuildCallable(
-                rootSession, projectSegment, reactorContext, taskSegment, duplicateArtifactIds);
+                rootSession, projectSegment, reactorContext, taskSegment, duplicateArtifactIds, prefetcher);
             List<MavenProject> downstreamDependencies = rootSession.getProjectDependencyGraph()
                 .getDownstreamProjects(mavenProject, false);
             // negate size for descending order
             tasks.add(service.submit(-downstreamDependencies.size(), cb));
+        }
+        if (prefetcher != null) {
+            prefetcher.start();
         }
 
         Set<MavenProject> completedProjects = new HashSet<>();
@@ -194,7 +235,8 @@ public class TurboBuilder implements Builder {
                         scheduledDependent,
                         reactorContext,
                         taskSegment,
-                        duplicateArtifactIds);
+                        duplicateArtifactIds,
+                        prefetcher);
                     List<MavenProject> downstreamDependencies = rootSession.getProjectDependencyGraph()
                         .getDownstreamProjects(mavenProject, false);
                     tasks.add(service.submit(-downstreamDependencies.size(), cb));
@@ -220,9 +262,13 @@ public class TurboBuilder implements Builder {
         ProjectSegment projectBuild,
         ReactorContext reactorContext,
         TaskSegment taskSegment,
-        Set<String> duplicateArtifactIds
+        Set<String> duplicateArtifactIds,
+        /*@Nullable*/ DependencyPrefetcher prefetcher
     ) {
         return () -> {
+            if (prefetcher != null) {
+                prefetcher.markStarted(projectBuild.getProject());
+            }
             final Thread currentThread = Thread.currentThread();
             final String originalThreadName = currentThread.getName();
             final MavenProject project = projectBuild.getProject();

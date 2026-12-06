@@ -100,6 +100,16 @@ To adjust the scheduling of a module, set these properties in the `<properties>`
 </properties>
 ```
 
+To load the remote dependencies of the modules ahead, pass `-DturboLoadDepsAhead=true` (or add it to
+`.mvn/maven.config`). By default, Maven resolves the dependencies of a module only when the module starts building.
+With this option, a background thread pool walks the module dependency graph on its own, independently of the
+build: it starts with the modules that have no upstream modules, and once a module's remote (non-reactor)
+dependencies are downloaded to the local repository, it moves on to the modules whose upstream modules are all done.
+So the downloads usually run well ahead of the build. Reactor modules are never resolved ahead. The pool size is 1
+by default, set `-DturboLoadDepsAheadThreads=N` to change it. Prefetching stops as soon as the build fails. This is
+best-effort: if prefetching fails, the error is only logged at debug level, and the regular dependency resolution of
+the module reports it as usual.
+
 Example adoption:
 * [Maven Surefire, in combination with Maven Surefire Cached extension](https://github.com/seregamorph/maven-surefire/pull/2) (20% faster build + cache complementary)
 * [Maven Surefire, in combination with Develocity Extension](https://github.com/seregamorph/maven-surefire/pull/1) (20% faster build + cache complementary)
