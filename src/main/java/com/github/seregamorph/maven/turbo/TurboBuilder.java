@@ -2,6 +2,7 @@ package com.github.seregamorph.maven.turbo;
 
 import static com.github.seregamorph.maven.turbo.MavenPropertyUtils.getProperty;
 import static com.github.seregamorph.maven.turbo.MavenPropertyUtils.isTrue;
+import static com.github.seregamorph.maven.turbo.OrderedExecutorUtils.getProjectOrder;
 
 import com.github.seregamorph.maven.turbo.SignalingExecutorCompletionService.ProjectEvent;
 import java.util.ArrayList;
@@ -140,8 +141,9 @@ public class TurboBuilder implements Builder {
             // the same graph iterated independently in the prefetcher executor
             ConcurrencyDependencyGraph loadDepsAheadGraph =
                 new ConcurrencyDependencyGraph(segmentProjectBuilds, rootSession.getProjectDependencyGraph());
-            prefetcher = new DependencyPrefetcher(repositorySystem, rootSession.getProjects(), loadDepsAheadGraph,
-                projectBuildMap, config.getLoadDepsAheadThreads());
+            prefetcher = new DependencyPrefetcher(repositorySystem, rootSession.getProjects(),
+                rootSession.getProjectDependencyGraph(), loadDepsAheadGraph, projectBuildMap,
+                config.getLoadDepsAheadThreads());
         }
         try {
             buildTaskSegment(rootSession, reactorContext, service, taskSegment, projectBuildMap, buildGraph,
@@ -174,10 +176,7 @@ public class TurboBuilder implements Builder {
             logger.debug("Scheduling: {}", projectSegment.getProject());
             Callable<MavenProject> cb = createBuildCallable(
                 rootSession, projectSegment, reactorContext, taskSegment, duplicateArtifactIds, prefetcher);
-            List<MavenProject> downstreamDependencies = rootSession.getProjectDependencyGraph()
-                .getDownstreamProjects(mavenProject, false);
-            // negate size for descending order
-            tasks.add(service.submit(-downstreamDependencies.size(), cb));
+            tasks.add(service.submit(getProjectOrder(rootSession.getProjectDependencyGraph(), mavenProject), cb));
         }
         if (prefetcher != null) {
             prefetcher.start();
@@ -228,9 +227,8 @@ public class TurboBuilder implements Builder {
                         taskSegment,
                         duplicateArtifactIds,
                         prefetcher);
-                    List<MavenProject> downstreamDependencies = rootSession.getProjectDependencyGraph()
-                        .getDownstreamProjects(mavenProject, false);
-                    tasks.add(service.submit(-downstreamDependencies.size(), cb));
+                    tasks.add(service.submit(
+                        getProjectOrder(rootSession.getProjectDependencyGraph(), mavenProject), cb));
                 }
             } catch (InterruptedException | ExecutionException e) {
                 rootSession.getResult().addException(e);

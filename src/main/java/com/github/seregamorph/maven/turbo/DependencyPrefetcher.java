@@ -13,10 +13,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.maven.RepositoryUtils;
+import org.apache.maven.execution.ProjectDependencyGraph;
 import org.apache.maven.lifecycle.internal.ProjectSegment;
 import org.apache.maven.lifecycle.internal.builder.multithreaded.ConcurrencyDependencyGraph;
 import org.apache.maven.model.DependencyManagement;
@@ -61,6 +61,7 @@ final class DependencyPrefetcher {
 
     private final RepositorySystem repositorySystem;
     private final Set<String> reactorProjectKeys;
+    private final ProjectDependencyGraph projectDependencyGraph;
     // ConcurrencyDependencyGraph is not thread safe, all access is synchronized on it
     private final ConcurrencyDependencyGraph loadDepsAheadGraph;
     private final Map<MavenProject, ProjectSegment> projectBuildMap;
@@ -73,6 +74,7 @@ final class DependencyPrefetcher {
     DependencyPrefetcher(
         RepositorySystem repositorySystem,
         Collection<MavenProject> reactorProjects,
+        ProjectDependencyGraph projectDependencyGraph,
         ConcurrencyDependencyGraph loadDepsAheadGraph,
         Map<MavenProject, ProjectSegment> projectBuildMap,
         int threads
@@ -83,10 +85,13 @@ final class DependencyPrefetcher {
             reactorProjectKeys.add(key(project.getGroupId(), project.getArtifactId(), project.getVersion()));
         }
         this.reactorProjectKeys = reactorProjectKeys;
+        this.projectDependencyGraph = projectDependencyGraph;
         this.loadDepsAheadGraph = loadDepsAheadGraph;
         this.projectBuildMap = projectBuildMap;
         AtomicInteger threadCounter = new AtomicInteger();
-        this.executor = Executors.newFixedThreadPool(threads, runnable -> {
+        // executor supporting task ordering, prioritize modules that have more downstream dependencies (same as the
+        // build executor)
+        this.executor = OrderedExecutorUtils.newFixedOrderedThreadPool(threads, runnable -> {
             Thread thread = new Thread(runnable, "mvn-turbo-deps-ahead-" + threadCounter.incrementAndGet());
             thread.setDaemon(true);
             return thread;
@@ -124,7 +129,12 @@ final class DependencyPrefetcher {
 
     private void submit(MavenProject project) {
         try {
-            executor.execute(() -> process(project));
+            // submit (not execute) to wrap the task as OrderedFutureTask comparable in the priority queue
+            int order = OrderedExecutorUtils.getProjectOrder(projectDependencyGraph, project);
+            executor.submit(new OrderedCallable<>(order, () -> {
+                process(project);
+                return null;
+            }));
         } catch (RejectedExecutionException e) {
             // cancelled
         }
