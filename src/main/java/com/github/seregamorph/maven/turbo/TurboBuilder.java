@@ -23,6 +23,7 @@ import javax.inject.Inject;
 import javax.inject.Named;
 import javax.inject.Singleton;
 import org.apache.maven.execution.MavenSession;
+import org.apache.maven.lifecycle.DefaultLifecycles;
 import org.apache.maven.lifecycle.internal.BuildThreadFactory;
 import org.apache.maven.lifecycle.internal.LifecycleModuleBuilder;
 import org.apache.maven.lifecycle.internal.ProjectBuildList;
@@ -57,14 +58,17 @@ public class TurboBuilder implements Builder {
 
     private final LifecycleModuleBuilder lifecycleModuleBuilder;
     private final RepositorySystem repositorySystem;
+    private final DefaultLifecycles defaultLifecycles;
 
     @Inject
     public TurboBuilder(
         LifecycleModuleBuilder lifecycleModuleBuilder,
-        RepositorySystem repositorySystem
+        RepositorySystem repositorySystem,
+        DefaultLifecycles defaultLifecycles
     ) {
         this.lifecycleModuleBuilder = lifecycleModuleBuilder;
         this.repositorySystem = repositorySystem;
+        this.defaultLifecycles = defaultLifecycles;
     }
 
     static boolean isTurboBuilder(MavenSession session) {
@@ -150,7 +154,8 @@ public class TurboBuilder implements Builder {
             ConcurrencyDependencyGraph loadDepsAheadGraph =
                 new ConcurrencyDependencyGraph(segmentProjectBuilds, rootSession.getProjectDependencyGraph());
             prefetcher = new DependencyPrefetcher(repositorySystem, rootSession.getProjects(), loadDepsAheadGraph,
-                projectBuildMap, config.getLoadDepsAheadThreads());
+                projectBuildMap, PluginPhaseFilter.of(defaultLifecycles, taskSegment),
+                config.getLoadDepsAheadThreads());
         }
         try {
             buildTaskSegment(rootSession, reactorContext, service, taskSegment, projectBuildMap, buildGraph,
