@@ -22,12 +22,16 @@ import org.apache.maven.execution.DefaultMavenExecutionResult;
 import org.apache.maven.execution.MavenSession;
 import org.apache.maven.graph.DefaultProjectDependencyGraph;
 import org.apache.maven.lifecycle.internal.LifecycleModuleBuilder;
+import org.apache.maven.lifecycle.internal.LifecycleTask;
 import org.apache.maven.lifecycle.internal.ProjectBuildList;
 import org.apache.maven.lifecycle.internal.ProjectSegment;
 import org.apache.maven.lifecycle.internal.ReactorBuildStatus;
 import org.apache.maven.lifecycle.internal.ReactorContext;
 import org.apache.maven.lifecycle.internal.TaskSegment;
+import org.apache.maven.model.Build;
 import org.apache.maven.model.Dependency;
+import org.apache.maven.model.Plugin;
+import org.apache.maven.model.PluginExecution;
 import org.apache.maven.project.MavenProject;
 import org.eclipse.aether.DefaultRepositorySystemSession;
 import org.eclipse.aether.RepositorySystem;
@@ -213,6 +217,38 @@ class TurboBuilderTest {
     }
 
     @Test
+    public void shouldPrefetchExecutedPluginsOnce() throws Exception {
+        loadDepsAhead = true;
+        var core = project("core");
+        var buildPlugin = project("build-plugin");
+        var app = project("app", core);
+        addRemoteDependency(app, "app-lib");
+        addPlugin(app, "org.example", "compiler-plugin", "compile");
+        // not executed in "mvn install"
+        addPlugin(app, "org.example", "deploy-plugin", "deploy");
+        // reactor module
+        addPlugin(app, "com.example", "build-plugin", "compile");
+        var report = project("report", app);
+        addRemoteDependency(report, "report-lib");
+        addPlugin(report, "org.example", "compiler-plugin", "compile");
+        // provided dependencies of plugins are not resolved by Maven
+        transitiveDependencies.put("compiler-plugin", List.of("org.example:plexus-compiler:1.0",
+            "org.apache.maven:maven-plugin-api:3.0@provided"));
+        builds.put(core, project -> {
+            await("resolved:report-lib");
+            signal(project);
+        });
+
+        var result = build(List.of(core, buildPlugin, app, report));
+
+        assertEquals(List.of(), result.getExceptions());
+        var prefetched = prefetchBatches.stream().flatMap(List::stream).sorted().collect(Collectors.toList());
+        assertEquals(List.of("app-lib", "compiler-plugin", "plexus-compiler", "report-lib"), prefetched);
+        // the plugins of a project are prefetched before its dependencies
+        assertOrder("resolved:compiler-plugin", "resolved:app-lib");
+    }
+
+    @Test
     public void shouldNotPrefetchDependenciesByDefault() throws Exception {
         var core = project("core");
         var app = project("app", core);
@@ -365,7 +401,8 @@ class TurboBuilderTest {
         reactorBuildStatus = new ReactorBuildStatus(graph);
         var reactorContext = new ReactorContext(result, getClass().getClassLoader(), reactorBuildStatus);
 
-        var taskSegment = new TaskSegment(false);
+        // like "mvn install"
+        var taskSegment = new TaskSegment(false, new LifecycleTask("install"));
         var projectSegments = new ArrayList<ProjectSegment>();
         for (MavenProject project : projects) {
             projectSegments.add(new ProjectSegment(project, taskSegment, session.clone()));
@@ -407,13 +444,23 @@ class TurboBuilderTest {
                 }
             });
 
-        new TurboBuilder(lifecycleModuleBuilder, repositorySystem).build(session, reactorContext,
+        new TurboBuilder(lifecycleModuleBuilder, repositorySystem, PluginPhaseFilterTest.defaultLifecycles()).build(session, reactorContext,
             new ProjectBuildList(projectSegments), List.of(taskSegment), reactorBuildStatus);
         return result;
     }
 
     private CollectResult collectDependencies(CollectRequest collectRequest) {
-        var root = new DefaultDependencyNode((org.eclipse.aether.artifact.Artifact) null);
+        DefaultDependencyNode root;
+        if (collectRequest.getRoot() == null) {
+            root = new DefaultDependencyNode((org.eclipse.aether.artifact.Artifact) null);
+        } else {
+            // plugin
+            root = new DefaultDependencyNode(collectRequest.getRoot());
+            for (String coords : transitiveDependencies.getOrDefault(
+                collectRequest.getRoot().getArtifact().getArtifactId(), List.of())) {
+                root.getChildren().add(node(coords));
+            }
+        }
         for (var dependency : collectRequest.getDependencies()) {
             var node = new DefaultDependencyNode(dependency);
             for (String coords : transitiveDependencies.getOrDefault(dependency.getArtifact().getArtifactId(),
@@ -463,8 +510,30 @@ class TurboBuilderTest {
         project.getModel().addDependency(modelDependency);
     }
 
+    /**
+     * @param coords "groupId:artifactId:version" with optional "@scope" suffix
+     */
     private static DefaultDependencyNode node(String coords) {
-        return new DefaultDependencyNode(new org.eclipse.aether.graph.Dependency(new DefaultArtifact(coords), "compile"));
+        int at = coords.indexOf('@');
+        String scope = at < 0 ? "compile" : coords.substring(at + 1);
+        var artifact = new DefaultArtifact(at < 0 ? coords : coords.substring(0, at));
+        return new DefaultDependencyNode(new org.eclipse.aether.graph.Dependency(artifact, scope));
+    }
+
+    private static void addPlugin(MavenProject project, String groupId, String artifactId, String phase) {
+        if (project.getModel().getBuild() == null) {
+            project.getModel().setBuild(new Build());
+        }
+        var plugin = new Plugin();
+        plugin.setGroupId(groupId);
+        plugin.setArtifactId(artifactId);
+        plugin.setVersion("1.0");
+        var execution = new PluginExecution();
+        execution.setId("default");
+        execution.setPhase(phase);
+        execution.addGoal("run");
+        plugin.addExecution(execution);
+        project.getModel().getBuild().addPlugin(plugin);
     }
 
     private static MavenProject waitingProject(String artifactId, MavenProject... dependencies) {

@@ -105,6 +105,8 @@ To load the remote dependencies of the modules ahead, pass `-DturboLoadDepsAhead
 With this option, a background thread pool walks the module dependency graph on its own, independently of the
 build: it starts with the modules that have no upstream modules, and once a module's remote (non-reactor)
 dependencies are downloaded to the local repository, it moves on to the modules whose upstream modules are all done.
+The build plugins executed in the build (bound to the executed lifecycle phases, e.g. up to `install` for
+`mvn clean install`) are prefetched too, each one once.
 So the downloads usually run well ahead of the build. Reactor modules are never resolved ahead. The pool size is 1
 by default, set `-DturboLoadDepsAheadThreads=N` to change it. Prefetching stops as soon as the build fails. This is
 best-effort: if prefetching fails, the error is only logged at debug level, and the regular dependency resolution of
