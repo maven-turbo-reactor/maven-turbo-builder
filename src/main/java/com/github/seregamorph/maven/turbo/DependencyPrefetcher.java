@@ -21,6 +21,7 @@ import org.apache.maven.lifecycle.internal.ProjectSegment;
 import org.apache.maven.lifecycle.internal.builder.multithreaded.ConcurrencyDependencyGraph;
 import org.apache.maven.model.DependencyManagement;
 import org.apache.maven.project.MavenProject;
+import org.apache.maven.project.RepositorySessionDecorator;
 import org.eclipse.aether.RepositorySystem;
 import org.eclipse.aether.RepositorySystemSession;
 import org.eclipse.aether.artifact.Artifact;
@@ -31,6 +32,7 @@ import org.eclipse.aether.graph.DependencyNode;
 import org.eclipse.aether.repository.LocalArtifactRequest;
 import org.eclipse.aether.repository.LocalArtifactResult;
 import org.eclipse.aether.repository.LocalRepositoryManager;
+import org.eclipse.aether.repository.WorkspaceReader;
 import org.eclipse.aether.resolution.ArtifactRequest;
 import org.eclipse.aether.resolution.ArtifactResolutionException;
 import org.slf4j.Logger;
@@ -47,9 +49,14 @@ import org.slf4j.LoggerFactory;
  * repository are resolved, in small batches: the resolver locks all artifacts of a request exclusively while
  * downloading, which would block the build threads resolving the same artifacts.
  * <p>
- * Reactor modules are excluded from the dependency collection: they may not be built yet, so the resolver would look
- * them up in the remote repositories. Their transitive remote dependencies are prefetched with the reactor module
- * itself.
+ * Modules of the multi-module project (including the ones not selected via "-pl") are excluded from the dependency
+ * collection: they may not be built yet, so the resolver would look them up in the remote repositories. The transitive
+ * remote dependencies of a selected module are prefetched with the module itself, the ones of a non-selected module are
+ * resolved by the regular project dependency resolution.
+ * <p>
+ * The repository session of a project is decorated with the {@link RepositorySessionDecorator}s the same way as
+ * Maven's own project dependency resolution does, e.g. a decorating workspace reader can map the modules to their
+ * local build output. The artifacts provided by the workspace reader are not resolved.
  * <p>
  * Failures are ignored (logged on debug level), the regular project dependency resolution reports them.
  *
@@ -60,7 +67,8 @@ final class DependencyPrefetcher {
     private static final Logger logger = LoggerFactory.getLogger(DependencyPrefetcher.class);
 
     private final RepositorySystem repositorySystem;
-    private final Set<String> reactorProjectKeys;
+    private final List<RepositorySessionDecorator> repositorySessionDecorators;
+    private final Set<String> moduleKeys;
     private final ProjectDependencyGraph projectDependencyGraph;
     // ConcurrencyDependencyGraph is not thread safe, all access is synchronized on it
     private final ConcurrencyDependencyGraph loadDepsAheadGraph;
@@ -73,18 +81,20 @@ final class DependencyPrefetcher {
 
     DependencyPrefetcher(
         RepositorySystem repositorySystem,
-        Collection<MavenProject> reactorProjects,
+        List<RepositorySessionDecorator> repositorySessionDecorators,
+        Collection<MavenProject> allProjects,
         ProjectDependencyGraph projectDependencyGraph,
         ConcurrencyDependencyGraph loadDepsAheadGraph,
         Map<MavenProject, ProjectSegment> projectBuildMap,
         int threads
     ) {
         this.repositorySystem = repositorySystem;
-        Set<String> reactorProjectKeys = new HashSet<>();
-        for (MavenProject project : reactorProjects) {
-            reactorProjectKeys.add(key(project.getGroupId(), project.getArtifactId(), project.getVersion()));
+        this.repositorySessionDecorators = repositorySessionDecorators;
+        Set<String> moduleKeys = new HashSet<>();
+        for (MavenProject project : allProjects) {
+            moduleKeys.add(key(project.getGroupId(), project.getArtifactId(), project.getVersion()));
         }
-        this.reactorProjectKeys = reactorProjectKeys;
+        this.moduleKeys = moduleKeys;
         this.projectDependencyGraph = projectDependencyGraph;
         this.loadDepsAheadGraph = loadDepsAheadGraph;
         this.projectBuildMap = projectBuildMap;
@@ -168,8 +178,7 @@ final class DependencyPrefetcher {
         }
         long startNanos = System.nanoTime();
         try {
-            RepositorySystemSession repositorySession = projectBuildMap.get(project).getSession()
-                .getRepositorySession();
+            RepositorySystemSession repositorySession = getRepositorySession(project);
             CollectRequest collectRequest = createCollectRequest(project, repositorySession);
             if (collectRequest.getDependencies().isEmpty()) {
                 logger.debug("No remote dependencies to prefetch for {}", project);
@@ -194,6 +203,21 @@ final class DependencyPrefetcher {
     }
 
     /**
+     * Same as {@link org.apache.maven.project.DefaultProjectDependenciesResolver}: apply the decorators to the
+     * repository session of the project, e.g. to replace the workspace reader.
+     */
+    private RepositorySystemSession getRepositorySession(MavenProject project) {
+        RepositorySystemSession repositorySession = projectBuildMap.get(project).getSession().getRepositorySession();
+        for (RepositorySessionDecorator decorator : repositorySessionDecorators) {
+            RepositorySystemSession decorated = decorator.decorate(project, repositorySession);
+            if (decorated != null) {
+                repositorySession = decorated;
+            }
+        }
+        return repositorySession;
+    }
+
+    /**
      * Collect the artifacts of the (conflict-resolved) dependency graph that are not available in the local
      * repository yet.
      * <p>
@@ -203,6 +227,7 @@ final class DependencyPrefetcher {
      */
     private List<ArtifactRequest> getMissingArtifacts(RepositorySystemSession repositorySession, DependencyNode root) {
         LocalRepositoryManager localRepositoryManager = repositorySession.getLocalRepositoryManager();
+        WorkspaceReader workspaceReader = repositorySession.getWorkspaceReader();
         Map<String, ArtifactRequest> missingArtifacts = new LinkedHashMap<>();
         Set<DependencyNode> visited = Collections.newSetFromMap(new IdentityHashMap<>());
         Deque<DependencyNode> nodes = new ArrayDeque<>();
@@ -218,8 +243,9 @@ final class DependencyPrefetcher {
             Artifact artifact = node.getArtifact();
             org.eclipse.aether.graph.Dependency dependency = node.getDependency();
             if (artifact == null || dependency == null || "system".equals(dependency.getScope())
-                || isReactorArtifact(artifact)
-                || missingArtifacts.containsKey(artifact.toString())) {
+                || isModuleArtifact(artifact)
+                || missingArtifacts.containsKey(artifact.toString())
+                || (workspaceReader != null && workspaceReader.findArtifact(artifact) != null)) {
                 continue;
             }
             LocalArtifactResult localArtifact = localRepositoryManager.find(repositorySession,
@@ -275,7 +301,7 @@ final class DependencyPrefetcher {
         ArtifactTypeRegistry typeRegistry = repositorySession.getArtifactTypeRegistry();
         List<Dependency> dependencies = new ArrayList<>();
         for (org.apache.maven.model.Dependency dependency : project.getDependencies()) {
-            if (!reactorProjectKeys.contains(
+            if (!moduleKeys.contains(
                 key(dependency.getGroupId(), dependency.getArtifactId(), dependency.getVersion()))) {
                 dependencies.add(RepositoryUtils.toDependency(dependency, typeRegistry));
             }
@@ -290,10 +316,10 @@ final class DependencyPrefetcher {
         return new CollectRequest(dependencies, managedDependencies, project.getRemoteProjectRepositories());
     }
 
-    private boolean isReactorArtifact(Artifact artifact) {
-        // reactor modules can still be reached via remote dependencies (rare), don't resolve them (they may be not
-        // built yet)
-        return reactorProjectKeys.contains(
+    private boolean isModuleArtifact(Artifact artifact) {
+        // modules can still be reached via remote dependencies (rare), don't resolve them (they may be not built yet,
+        // or not selected via "-pl")
+        return moduleKeys.contains(
             key(artifact.getGroupId(), artifact.getArtifactId(), artifact.getBaseVersion()));
     }
 

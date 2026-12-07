@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.File;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -29,8 +30,10 @@ import org.apache.maven.lifecycle.internal.ReactorContext;
 import org.apache.maven.lifecycle.internal.TaskSegment;
 import org.apache.maven.model.Dependency;
 import org.apache.maven.project.MavenProject;
+import org.apache.maven.project.RepositorySessionDecorator;
 import org.eclipse.aether.DefaultRepositorySystemSession;
 import org.eclipse.aether.RepositorySystem;
+import org.eclipse.aether.RepositorySystemSession;
 import org.eclipse.aether.artifact.DefaultArtifact;
 import org.eclipse.aether.collection.CollectRequest;
 import org.eclipse.aether.collection.CollectResult;
@@ -38,6 +41,8 @@ import org.eclipse.aether.graph.DefaultDependencyNode;
 import org.eclipse.aether.repository.LocalArtifactRequest;
 import org.eclipse.aether.repository.LocalArtifactResult;
 import org.eclipse.aether.repository.LocalRepositoryManager;
+import org.eclipse.aether.repository.WorkspaceReader;
+import org.eclipse.aether.repository.WorkspaceRepository;
 import org.eclipse.aether.resolution.ArtifactRequest;
 import org.eclipse.aether.resolution.ArtifactResult;
 import org.junit.jupiter.api.Test;
@@ -62,6 +67,11 @@ class TurboBuilderTest {
     private String connectorThreads;
     // behaviour of the prefetch of a module by its remote dependency artifactId, default: success
     private final Map<String, Prefetch> prefetches = new ConcurrentHashMap<>();
+    private final List<RepositorySessionDecorator> repositorySessionDecorators = new ArrayList<>();
+    // repository sessions passed to collectDependencies
+    private final List<RepositorySystemSession> collectSessions = Collections.synchronizedList(new ArrayList<>());
+    // artifactIds of the direct dependencies of each collectDependencies request
+    private final List<List<String>> collectedDependencies = Collections.synchronizedList(new ArrayList<>());
     private ReactorBuildStatus reactorBuildStatus;
     private boolean loadDepsAhead;
     private String loadDepsAheadThreads;
@@ -113,6 +123,75 @@ class TurboBuilderTest {
         assertEquals(1, prefetchBatches.size(), events::toString);
         assertEquals(Set.of("app-lib", "core", "transitive-lib"), Set.copyOf(prefetchBatches.get(0)));
         assertEquals(3, prefetchBatches.get(0).size(), "core:0.9 only, core:1.0 is a reactor module");
+    }
+
+    @Test
+    public void shouldNotPrefetchNonSelectedModules() throws Exception {
+        loadDepsAhead = true;
+        // a module of the multi-module project not selected via "-pl"
+        var resources = project("resources");
+        var core = project("core");
+        var app = project("app", core, resources);
+        addRemoteDependency(app, "app-lib");
+        // the non-selected module reached via a remote dependency
+        transitiveDependencies.put("app-lib", List.of("com.example:resources:1.0", "org.example:transitive-lib:1.0"));
+        builds.put(core, project -> {
+            await("resolved:transitive-lib");
+            signal(project);
+        });
+
+        var result = build(List.of(core, app), List.of(resources, core, app));
+
+        assertEquals(List.of(), result.getExceptions());
+        assertEquals(List.of(List.of("app-lib")), collectedDependencies, events::toString);
+        assertEquals(1, prefetchBatches.size(), events::toString);
+        assertEquals(Set.of("app-lib", "transitive-lib"), Set.copyOf(prefetchBatches.get(0)));
+    }
+
+    @Test
+    public void shouldApplyRepositorySessionDecorators() throws Exception {
+        loadDepsAhead = true;
+        var core = project("core");
+        var app = project("app", core);
+        // a module of the multi-module project not selected via "-pl" is not a reactor module, but it's provided by
+        // a decorating workspace reader (e.g. maven-local-workspace-reader), so it should not be resolved remotely
+        addRemoteDependency(app, "not-selected");
+        transitiveDependencies.put("not-selected", List.of("org.example:transitive-lib:1.0"));
+        WorkspaceReader workspaceReader = new WorkspaceReader() {
+            private final WorkspaceRepository repository = new WorkspaceRepository("test");
+
+            @Override
+            public WorkspaceRepository getRepository() {
+                return repository;
+            }
+
+            @Override
+            public File findArtifact(org.eclipse.aether.artifact.Artifact artifact) {
+                return "not-selected".equals(artifact.getArtifactId()) ? new File("not-selected.jar") : null;
+            }
+
+            @Override
+            public List<String> findVersions(org.eclipse.aether.artifact.Artifact artifact) {
+                return List.of();
+            }
+        };
+        repositorySessionDecorators.add((project, session) -> null);
+        repositorySessionDecorators.add((project, session) -> {
+            var decorated = new DefaultRepositorySystemSession(session);
+            decorated.setWorkspaceReader(workspaceReader);
+            return decorated;
+        });
+        builds.put(core, project -> {
+            await("resolved:transitive-lib");
+            signal(project);
+        });
+
+        var result = build(List.of(core, app));
+
+        assertEquals(List.of(), result.getExceptions());
+        assertEquals(List.of(List.of("transitive-lib")), prefetchBatches, events::toString);
+        assertEquals(1, collectSessions.size());
+        assertEquals(workspaceReader, collectSessions.get(0).getWorkspaceReader());
     }
 
     @Test
@@ -332,6 +411,13 @@ class TurboBuilderTest {
     }
 
     private DefaultMavenExecutionResult build(List<MavenProject> projects) throws Exception {
+        return build(projects, projects);
+    }
+
+    private DefaultMavenExecutionResult build(
+        List<MavenProject> projects,
+        List<MavenProject> allProjects
+    ) throws Exception {
         var request = new DefaultMavenExecutionRequest();
         request.setDegreeOfConcurrency(4);
         var userProperties = new Properties();
@@ -360,6 +446,7 @@ class TurboBuilderTest {
         }
         var session = new MavenSession(null, repositorySession, request, result);
         session.setProjects(projects);
+        session.setAllProjects(allProjects);
         var graph = new DefaultProjectDependencyGraph(projects);
         session.setProjectDependencyGraph(graph);
         reactorBuildStatus = new ReactorBuildStatus(graph);
@@ -399,6 +486,7 @@ class TurboBuilderTest {
             new Class<?>[]{RepositorySystem.class}, (proxy, method, args) -> {
                 switch (method.getName()) {
                     case "collectDependencies":
+                        collectSessions.add((RepositorySystemSession) args[0]);
                         return collectDependencies((CollectRequest) args[1]);
                     case "resolveArtifacts":
                         return resolveArtifacts((Collection<ArtifactRequest>) args[1]);
@@ -407,12 +495,15 @@ class TurboBuilderTest {
                 }
             });
 
-        new TurboBuilder(lifecycleModuleBuilder, repositorySystem).build(session, reactorContext,
+        new TurboBuilder(lifecycleModuleBuilder, repositorySystem, repositorySessionDecorators).build(session, reactorContext,
             new ProjectBuildList(projectSegments), List.of(taskSegment), reactorBuildStatus);
         return result;
     }
 
     private CollectResult collectDependencies(CollectRequest collectRequest) {
+        collectedDependencies.add(collectRequest.getDependencies().stream()
+            .map(dependency -> dependency.getArtifact().getArtifactId())
+            .collect(Collectors.toList()));
         var root = new DefaultDependencyNode((org.eclipse.aether.artifact.Artifact) null);
         for (var dependency : collectRequest.getDependencies()) {
             var node = new DefaultDependencyNode(dependency);

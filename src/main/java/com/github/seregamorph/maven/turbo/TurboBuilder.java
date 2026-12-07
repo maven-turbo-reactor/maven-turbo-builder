@@ -31,6 +31,7 @@ import org.apache.maven.lifecycle.internal.TaskSegment;
 import org.apache.maven.lifecycle.internal.builder.Builder;
 import org.apache.maven.lifecycle.internal.builder.multithreaded.ConcurrencyDependencyGraph;
 import org.apache.maven.project.MavenProject;
+import org.apache.maven.project.RepositorySessionDecorator;
 import org.eclipse.aether.RepositorySystem;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -55,14 +56,17 @@ public class TurboBuilder implements Builder {
 
     private final LifecycleModuleBuilder lifecycleModuleBuilder;
     private final RepositorySystem repositorySystem;
+    private final List<RepositorySessionDecorator> repositorySessionDecorators;
 
     @Inject
     public TurboBuilder(
         LifecycleModuleBuilder lifecycleModuleBuilder,
-        RepositorySystem repositorySystem
+        RepositorySystem repositorySystem,
+        List<RepositorySessionDecorator> repositorySessionDecorators
     ) {
         this.lifecycleModuleBuilder = lifecycleModuleBuilder;
         this.repositorySystem = repositorySystem;
+        this.repositorySessionDecorators = repositorySessionDecorators;
     }
 
     static boolean isTurboBuilder(MavenSession session) {
@@ -141,7 +145,11 @@ public class TurboBuilder implements Builder {
             // the same graph iterated independently in the prefetcher executor
             ConcurrencyDependencyGraph loadDepsAheadGraph =
                 new ConcurrencyDependencyGraph(segmentProjectBuilds, rootSession.getProjectDependencyGraph());
-            prefetcher = new DependencyPrefetcher(repositorySystem, rootSession.getProjects(),
+            // all modules of the multi-module project, not only the ones selected via "-pl" (may be not defined in
+            // some embedded environments)
+            List<MavenProject> allProjects = rootSession.getAllProjects() == null
+                ? rootSession.getProjects() : rootSession.getAllProjects();
+            prefetcher = new DependencyPrefetcher(repositorySystem, repositorySessionDecorators, allProjects,
                 rootSession.getProjectDependencyGraph(), loadDepsAheadGraph, projectBuildMap,
                 config.getLoadDepsAheadThreads());
         }
