@@ -64,7 +64,7 @@ To set up the extension add to `.mvn/extensions.xml` in the root of the project
         <!-- https://github.com/maven-turbo-reactor/maven-turbo-builder -->
         <groupId>com.github.seregamorph</groupId>
         <artifactId>maven-turbo-builder</artifactId>
-        <version>1.5</version>
+        <version>1.6</version>
     </extension>
 </extensions>
 ```
@@ -84,7 +84,7 @@ of the CPU cores are powerful).
 Also note, that `mvnd` (Maven Daemon) has an [issue](https://github.com/apache/maven-mvnd/issues/1439) with processing mentioned `.mvn/maven.config` parameters. To use
 the Turbo builder with `mvnd`, use CLI parameter `-Dmvnd.builder=turbo`, e.g.
 ```shell
-mvnd clean verify  -Dmvnd.builder=turbo
+mvnd clean verify -Dmvnd.builder=turbo
 ```
 
 To adjust the scheduling of a module, set these properties in the `<properties>` section of the module `pom.xml`
@@ -126,7 +126,7 @@ Compatibility:
 
 Supported versions:
 * `Java` 8+
-* `Maven` 3.6.x-3.10.x, 4.0.x
+* `Maven` 3.6.x-3.10.x, 4.0.x (now RC)
 * all standard plugins like `maven-surefire-plugin`, `maven-failsafe-plugin` and other
 * plugins like Jacoco are also supported, but potentially may require to change the goal execution phase
 
