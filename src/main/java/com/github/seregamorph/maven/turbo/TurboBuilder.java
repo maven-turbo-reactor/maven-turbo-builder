@@ -102,7 +102,7 @@ public class TurboBuilder implements Builder {
         for (ProjectSegment segment : projectBuilds) {
             segment.getSession().setParallel(parallel);
         }
-        // executor supporting task ordering, prioritize building modules that have more downstream dependencies
+        // executor supporting task ordering, prioritize building modules with the longer chain of downstream dependencies
         ExecutorService executor = OrderedExecutorUtils.newFixedOrderedThreadPool(nThreads, new BuildThreadFactory());
         SignalingExecutorCompletionService service = new SignalingExecutorCompletionService(executor);
         TurboBuilderConfig config = TurboBuilderConfig.fromSession(session);

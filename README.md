@@ -14,7 +14,7 @@ parallelism this extension does these things:
 * changes the order of `*test*` phases and `*package*`, `package` is executed before `test` (not after as default)
 * schedules module build of downstream dependencies when `package` phase was executed, not waiting for all phases (like
   `test`, `integration-test`, `install`, `deploy`, etc.)
-* prioritizes building modules with the maximum number of the downstream dependencies to reduce the chance of
+* prioritizes building modules with the longest chain of downstream dependencies (critical path) to reduce the chance of
   unloaded worker threads
 * optionally (opt-in via `-DturboLoadDepsAhead=true`) loads remote dependencies of modules ahead to unblock worker
   threads, so they don't wait for downloads
