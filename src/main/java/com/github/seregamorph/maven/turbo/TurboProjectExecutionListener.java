@@ -31,6 +31,12 @@ public class TurboProjectExecutionListener implements ProjectExecutionListener {
                     return lifecyclePhase != null && isAnyPackage(lifecyclePhase);
                 })
                 .collect(Collectors.toList());
+            if (execution.packageMojos.isEmpty()) {
+                // no package phase, but the jar may be built by a goal from the command line like "jar:jar"
+                execution.packageMojos = mojoExecutions.stream()
+                    .filter(mojo -> isAnyPackage(MojoUtils.getMojoPhase(mojo)))
+                    .collect(Collectors.toList());
+            }
 
             TurboBuilderConfig config = TurboBuilderConfig.fromSession(event.getSession());
             PhaseOrderPatcher.reorderMojoExecutions(config, mojoExecutions);

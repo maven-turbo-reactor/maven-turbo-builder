@@ -3,6 +3,7 @@ package com.github.seregamorph.maven.turbo;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 import java.util.function.Function;
 import org.apache.maven.plugin.MojoExecution;
 
@@ -82,7 +83,10 @@ class PhaseOrderPatcher {
     static void reorderMojoExecutions(TurboBuilderConfig config, List<MojoExecution> mojoExecutions) {
         boolean compileTestsBeforePackage = config.isTurboTestCompile()
             || TestJarSupport.hasTestJar(mojoExecutions);
-        reorderPhases(compileTestsBeforePackage, mojoExecutions, MojoUtils::getMojoPhase);
+        // Only the lifecycle phase matters here, not the default phase of the mojo: goals from the command line have no
+        // lifecycle phase and should be executed in the order specified by the user.
+        reorderPhases(compileTestsBeforePackage, mojoExecutions,
+            mojoExecution -> Objects.toString(mojoExecution.getLifecyclePhase(), "none"));
     }
 
     /**

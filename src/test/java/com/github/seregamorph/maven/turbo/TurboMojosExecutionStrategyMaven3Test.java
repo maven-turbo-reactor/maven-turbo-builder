@@ -154,9 +154,44 @@ class TurboMojosExecutionStrategyMaven3Test {
         shouldReorderAndSignalImpl(false, phases, expectedEvents);
     }
 
+    @Test
+    public void shouldNotReorderCommandLineGoal() throws LifecycleExecutionException {
+        var phases = List.of("compile", "test", "package", "verify");
+        var expectedEvents = List.of(
+            "exec:compile",
+            "exec:package",
+            "signal",
+            "exec:test",
+            "exec:verify",
+            "exec:command-line"
+        );
+        shouldReorderAndSignalImpl(false, phases, "package", expectedEvents);
+    }
+
+    @Test
+    public void shouldSignalAfterCommandLinePackageGoalIfNoPackagePhase() throws LifecycleExecutionException {
+        var phases = List.of("compile", "test");
+        var expectedEvents = List.of(
+            "exec:compile",
+            "exec:test",
+            "exec:command-line",
+            "signal"
+        );
+        shouldReorderAndSignalImpl(false, phases, "package", expectedEvents);
+    }
+
     private static void shouldReorderAndSignalImpl(
         boolean hasTestJar,
         List<String> phases,
+        List<String> expectedEvents
+    ) throws LifecycleExecutionException {
+        shouldReorderAndSignalImpl(hasTestJar, phases, null, expectedEvents);
+    }
+
+    private static void shouldReorderAndSignalImpl(
+        boolean hasTestJar,
+        List<String> phases,
+        /*@Nullable*/ String commandLineGoalDefaultPhase,
         List<String> expectedEvents
     ) throws LifecycleExecutionException {
         var executionPlan = phases.stream()
@@ -174,6 +209,13 @@ class TurboMojosExecutionStrategyMaven3Test {
                 return execution;
             })
             .collect(Collectors.toList());
+        if (commandLineGoalDefaultPhase != null) {
+            // goals from the command line have no lifecycle phase, only the default phase of the mojo
+            var mojoDescriptor = new MojoDescriptor();
+            mojoDescriptor.setPluginDescriptor(new PluginDescriptor());
+            mojoDescriptor.setPhase(commandLineGoalDefaultPhase);
+            executionPlan.add(new MojoExecution(mojoDescriptor));
+        }
 
         var request = new DefaultMavenExecutionRequest();
         var session = new MavenSession(null, null, request, null);
@@ -188,7 +230,8 @@ class TurboMojosExecutionStrategyMaven3Test {
             @Override
             public void run(MojoExecution execution) {
                 turboMojoExecutionListener.beforeMojoExecution(new MojoExecutionEvent(session, project, execution, null));
-                eventsList.add("exec:" + execution.getLifecyclePhase());
+                String phase = execution.getLifecyclePhase();
+                eventsList.add("exec:" + (phase == null ? "command-line" : phase));
                 turboMojoExecutionListener.afterMojoExecutionSuccess(new MojoExecutionEvent(session, project, execution, null));
             }
         };
