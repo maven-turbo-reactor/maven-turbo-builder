@@ -29,7 +29,7 @@ final class OrderedExecutorUtils {
     }
 
     /**
-     * Order of the project task: projects with more direct downstream dependencies go first.
+     * Order of the project task: projects with more downstream dependencies (including transitive) go first.
      */
     static int getProjectOrder(ProjectDependencyGraph projectDependencyGraph, MavenProject project) {
         // negate size for descending order
