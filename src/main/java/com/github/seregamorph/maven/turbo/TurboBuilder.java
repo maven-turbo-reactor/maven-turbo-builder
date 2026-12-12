@@ -3,6 +3,7 @@ package com.github.seregamorph.maven.turbo;
 import static com.github.seregamorph.maven.turbo.MavenPropertyUtils.getProperty;
 import static com.github.seregamorph.maven.turbo.MavenPropertyUtils.isTrue;
 import static com.github.seregamorph.maven.turbo.OrderedExecutorUtils.getProjectOrder;
+import static com.github.seregamorph.maven.turbo.OrderedExecutorUtils.sortByProjectOrder;
 
 import com.github.seregamorph.maven.turbo.SignalingExecutorCompletionService.ProjectEvent;
 import java.util.ArrayList;
@@ -179,7 +180,9 @@ public class TurboBuilder implements Builder {
         // collect all submitted tasks to join them at the end
         List<Future<MavenProject>> tasks = new ArrayList<>();
         // schedule independent projects
-        for (MavenProject mavenProject : buildGraph.getRootSchedulableBuilds()) {
+        List<MavenProject> sortedRootProjects = sortByProjectOrder(
+            rootSession.getProjectDependencyGraph(), buildGraph.getRootSchedulableBuilds());
+        for (MavenProject mavenProject : sortedRootProjects) {
             ProjectSegment projectSegment = projectBuildMap.get(mavenProject);
             logger.debug("Scheduling: {}", projectSegment.getProject());
             Callable<MavenProject> cb = createBuildCallable(
@@ -225,7 +228,9 @@ public class TurboBuilder implements Builder {
                     }
                 }
 
-                for (MavenProject mavenProject : newItemsThatCanBeBuilt) {
+                List<MavenProject> sortedNewItems = sortByProjectOrder(
+                    rootSession.getProjectDependencyGraph(), newItemsThatCanBeBuilt);
+                for (MavenProject mavenProject : sortedNewItems) {
                     ProjectSegment scheduledDependent = projectBuildMap.get(mavenProject);
                     logger.debug("Scheduling: {}", scheduledDependent);
                     Callable<MavenProject> cb = createBuildCallable(

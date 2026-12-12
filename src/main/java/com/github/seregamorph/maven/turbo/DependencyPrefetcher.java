@@ -116,7 +116,9 @@ final class DependencyPrefetcher {
         synchronized (loadDepsAheadGraph) {
             rootProjects = loadDepsAheadGraph.getRootSchedulableBuilds();
         }
-        for (MavenProject project : rootProjects) {
+        List<MavenProject> sortedProjects = OrderedExecutorUtils.sortByProjectOrder(projectDependencyGraph,
+            rootProjects);
+        for (MavenProject project : sortedProjects) {
             submit(project);
         }
     }
@@ -162,7 +164,9 @@ final class DependencyPrefetcher {
         synchronized (loadDepsAheadGraph) {
             nextProjects = loadDepsAheadGraph.markAsFinished(project);
         }
-        for (MavenProject nextProject : nextProjects) {
+        List<MavenProject> sortedProjects = OrderedExecutorUtils.sortByProjectOrder(projectDependencyGraph,
+            nextProjects);
+        for (MavenProject nextProject : sortedProjects) {
             submit(nextProject);
         }
     }

@@ -75,6 +75,7 @@ class TurboBuilderTest {
     private ReactorBuildStatus reactorBuildStatus;
     private boolean loadDepsAhead;
     private String loadDepsAheadThreads;
+    private int degreeOfConcurrency = 4;
 
     @Test
     public void shouldPrefetchDependenciesAheadOfBuild() throws Exception {
@@ -410,6 +411,38 @@ class TurboBuilderTest {
         assertFalse(events.stream().anyMatch(event -> event.endsWith(":report")), events::toString);
     }
 
+    @Test
+    public void shouldStartRootProjectsInPriorityOrder() throws Exception {
+        degreeOfConcurrency = 1;
+        var leaf = project("leaf");
+        var core = project("core");
+        var app = project("app", core);
+
+        var result = build(List.of(leaf, core, app));
+
+        assertEquals(List.of(), result.getExceptions());
+        assertOrder("start:core", "start:leaf");
+    }
+
+    @Test
+    public void shouldStartReleasedProjectsInPriorityOrder() throws Exception {
+        degreeOfConcurrency = 2;
+        var lib = project("lib");
+        var leaf = project("leaf", lib);
+        var core = project("core", lib);
+        var app = project("app", core);
+        builds.put(lib, project -> {
+            // releases leaf and core at once, while only one thread is free
+            signal(project);
+            await("end:leaf");
+        });
+
+        var result = build(List.of(lib, leaf, core, app));
+
+        assertEquals(List.of(), result.getExceptions());
+        assertOrder("start:core", "start:leaf");
+    }
+
     private DefaultMavenExecutionResult build(List<MavenProject> projects) throws Exception {
         return build(projects, projects);
     }
@@ -419,7 +452,7 @@ class TurboBuilderTest {
         List<MavenProject> allProjects
     ) throws Exception {
         var request = new DefaultMavenExecutionRequest();
-        request.setDegreeOfConcurrency(4);
+        request.setDegreeOfConcurrency(degreeOfConcurrency);
         var userProperties = new Properties();
         if (loadDepsAhead) {
             userProperties.setProperty("turboLoadDepsAhead", "true");
