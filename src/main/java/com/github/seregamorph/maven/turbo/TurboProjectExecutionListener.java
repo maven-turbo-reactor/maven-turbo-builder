@@ -33,9 +33,7 @@ public class TurboProjectExecutionListener implements ProjectExecutionListener {
                 .collect(Collectors.toList());
 
             TurboBuilderConfig config = TurboBuilderConfig.fromSession(event.getSession());
-            boolean compileTestsBeforePackage = config.isTurboTestCompile()
-                || TestJarSupport.hasTestJar(mojoExecutions);
-            PhaseOrderPatcher.reorderPhases(compileTestsBeforePackage, mojoExecutions, MojoUtils::getMojoPhase);
+            PhaseOrderPatcher.reorderMojoExecutions(config, mojoExecutions);
         });
     }
 

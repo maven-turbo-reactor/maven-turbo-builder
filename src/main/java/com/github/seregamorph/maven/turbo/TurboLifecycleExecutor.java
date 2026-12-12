@@ -102,9 +102,7 @@ public class TurboLifecycleExecutor implements LifecycleExecutor {
         if (TurboBuilder.isTurboBuilder(session)) {
             TurboBuilderConfig config = TurboBuilderConfig.fromSession(session);
             List<MojoExecution> mojoExecutions = defaultExecutionPlan.getMojoExecutions();
-            boolean compileTestsBeforePackage = config.isTurboTestCompile()
-                || TestJarSupport.hasTestJar(mojoExecutions);
-            PhaseOrderPatcher.reorderPhases(compileTestsBeforePackage, mojoExecutions, MojoUtils::getMojoPhase);
+            PhaseOrderPatcher.reorderMojoExecutions(config, mojoExecutions);
             List<ExecutionPlanItem> executionPlanItems = new ArrayList<>();
             for (MojoExecution mojoExecution : mojoExecutions) {
                 executionPlanItems.add(new ExecutionPlanItem(mojoExecution));

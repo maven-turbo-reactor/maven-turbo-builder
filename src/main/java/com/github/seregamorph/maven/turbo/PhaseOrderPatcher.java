@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.function.Function;
+import org.apache.maven.plugin.MojoExecution;
 
 /**
  * @author Sergey Chernov
@@ -74,6 +75,15 @@ class PhaseOrderPatcher {
         "deploy"
     ]
 */
+
+    /**
+     * Reorders the mojo executions of a project according to the configuration
+     */
+    static void reorderMojoExecutions(TurboBuilderConfig config, List<MojoExecution> mojoExecutions) {
+        boolean compileTestsBeforePackage = config.isTurboTestCompile()
+            || TestJarSupport.hasTestJar(mojoExecutions);
+        reorderPhases(compileTestsBeforePackage, mojoExecutions, MojoUtils::getMojoPhase);
+    }
 
     /**
      * Reorders the List of MojoExecution
