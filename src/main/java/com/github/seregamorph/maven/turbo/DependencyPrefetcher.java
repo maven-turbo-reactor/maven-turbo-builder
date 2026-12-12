@@ -99,8 +99,8 @@ final class DependencyPrefetcher {
         this.loadDepsAheadGraph = loadDepsAheadGraph;
         this.projectBuildMap = projectBuildMap;
         AtomicInteger threadCounter = new AtomicInteger();
-        // executor supporting task ordering, prioritize modules that have more downstream dependencies (same as the
-        // build executor)
+        // executor supporting task ordering, prioritize modules with the longer chain of downstream dependencies
+        // (same as the build executor)
         this.executor = OrderedExecutorUtils.newFixedOrderedThreadPool(threads, runnable -> {
             Thread thread = new Thread(runnable, "mvn-turbo-deps-ahead-" + threadCounter.incrementAndGet());
             thread.setDaemon(true);

@@ -1,5 +1,7 @@
 package com.github.seregamorph.maven.turbo;
 
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.PriorityBlockingQueue;
 import java.util.concurrent.RunnableFuture;
@@ -29,11 +31,30 @@ final class OrderedExecutorUtils {
     }
 
     /**
-     * Order of the project task: projects with more direct downstream dependencies go first.
+     * Order of the project task: projects with the longer critical path (the longest chain of downstream
+     * dependencies) go first. A project without downstream projects has order 0.
      */
     static int getProjectOrder(ProjectDependencyGraph projectDependencyGraph, MavenProject project) {
-        // negate size for descending order
-        return -projectDependencyGraph.getDownstreamProjects(project, true).size();
+        // negate depth for descending order
+        return -getDownstreamDepth(projectDependencyGraph, project, new HashMap<>());
+    }
+
+    private static int getDownstreamDepth(
+        ProjectDependencyGraph projectDependencyGraph,
+        MavenProject project,
+        Map<MavenProject, Integer> depths
+    ) {
+        // memoized, otherwise the number of visited paths can grow exponentially
+        Integer cached = depths.get(project);
+        if (cached != null) {
+            return cached;
+        }
+        int depth = 0;
+        for (MavenProject downstream : projectDependencyGraph.getDownstreamProjects(project, false)) {
+            depth = Math.max(depth, 1 + getDownstreamDepth(projectDependencyGraph, downstream, depths));
+        }
+        depths.put(project, depth);
+        return depth;
     }
 
     private OrderedExecutorUtils() {
