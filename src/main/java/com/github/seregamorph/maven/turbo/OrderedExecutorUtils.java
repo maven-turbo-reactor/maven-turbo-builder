@@ -33,7 +33,7 @@ final class OrderedExecutorUtils {
      */
     static int getProjectOrder(ProjectDependencyGraph projectDependencyGraph, MavenProject project) {
         // negate size for descending order
-        return -projectDependencyGraph.getDownstreamProjects(project, false).size();
+        return -projectDependencyGraph.getDownstreamProjects(project, true).size();
     }
 
     private OrderedExecutorUtils() {
