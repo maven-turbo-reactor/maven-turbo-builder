@@ -16,7 +16,7 @@ class OrderedCallable<T> implements Callable<T>, Comparable<OrderedCallable<T>> 
     }
 
     @Override
-    public int compareTo(OrderedCallable that) {
+    public int compareTo(OrderedCallable<T> that) {
         return Integer.compare(order, that.order);
     }
 
