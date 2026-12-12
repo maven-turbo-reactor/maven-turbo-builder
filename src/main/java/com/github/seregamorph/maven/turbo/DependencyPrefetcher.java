@@ -241,7 +241,7 @@ final class DependencyPrefetcher {
                 nodes.push(child);
             }
             Artifact artifact = node.getArtifact();
-            org.eclipse.aether.graph.Dependency dependency = node.getDependency();
+            Dependency dependency = node.getDependency();
             if (artifact == null || dependency == null || "system".equals(dependency.getScope())
                 || isModuleArtifact(artifact)
                 || missingArtifacts.containsKey(artifact.toString())
