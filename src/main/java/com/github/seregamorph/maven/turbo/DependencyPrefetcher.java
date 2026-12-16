@@ -20,12 +20,14 @@ import org.apache.maven.execution.ProjectDependencyGraph;
 import org.apache.maven.lifecycle.internal.ProjectSegment;
 import org.apache.maven.lifecycle.internal.builder.multithreaded.ConcurrencyDependencyGraph;
 import org.apache.maven.model.DependencyManagement;
+import org.apache.maven.model.Plugin;
 import org.apache.maven.project.MavenProject;
 import org.apache.maven.project.RepositorySessionDecorator;
 import org.eclipse.aether.RepositorySystem;
 import org.eclipse.aether.RepositorySystemSession;
 import org.eclipse.aether.artifact.Artifact;
 import org.eclipse.aether.artifact.ArtifactTypeRegistry;
+import org.eclipse.aether.artifact.DefaultArtifact;
 import org.eclipse.aether.collection.CollectRequest;
 import org.eclipse.aether.graph.Dependency;
 import org.eclipse.aether.graph.DependencyNode;
@@ -39,7 +41,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Best-effort background download of remote (non-reactor) dependencies of the projects of a task segment. It iterates
+ * Best-effort background download of remote (non-reactor) dependencies and build plugins (with their dependencies) of
+ * the projects of a task segment. It iterates
  * its own copy of the project dependency graph independently of the build: it starts with the root projects, and once
  * the dependencies of a project are resolved, its downstream projects whose upstream projects are all resolved are
  * submitted. So it is not limited by the build progress and usually runs well ahead of it.
@@ -58,6 +61,8 @@ import org.slf4j.LoggerFactory;
  * Maven's own project dependency resolution does, e.g. a decorating workspace reader can map the modules to their
  * local build output. The artifacts provided by the workspace reader are not resolved.
  * <p>
+ * Only the build plugins executed in the task segment are prefetched (see {@link PluginPhaseFilter}), each one once.
+ * <p>
  * Failures are ignored (logged on debug level), the regular project dependency resolution reports them.
  *
  * @author Sergey Chernov
@@ -73,7 +78,11 @@ final class DependencyPrefetcher {
     // ConcurrencyDependencyGraph is not thread safe, all access is synchronized on it
     private final ConcurrencyDependencyGraph loadDepsAheadGraph;
     private final Map<MavenProject, ProjectSegment> projectBuildMap;
+    private final PluginPhaseFilter pluginPhaseFilter;
     private final ExecutorService executor;
+
+    // build plugins (incl. plugin dependencies) already prefetched or being prefetched
+    private final Set<String> prefetchedPlugins = ConcurrentHashMap.newKeySet();
 
     // projects which have started building, their own dependency resolution does the job
     private final Set<MavenProject> started = ConcurrentHashMap.newKeySet();
@@ -86,6 +95,7 @@ final class DependencyPrefetcher {
         ProjectDependencyGraph projectDependencyGraph,
         ConcurrencyDependencyGraph loadDepsAheadGraph,
         Map<MavenProject, ProjectSegment> projectBuildMap,
+        PluginPhaseFilter pluginPhaseFilter,
         int threads
     ) {
         this.repositorySystem = repositorySystem;
@@ -98,6 +108,7 @@ final class DependencyPrefetcher {
         this.projectDependencyGraph = projectDependencyGraph;
         this.loadDepsAheadGraph = loadDepsAheadGraph;
         this.projectBuildMap = projectBuildMap;
+        this.pluginPhaseFilter = pluginPhaseFilter;
         AtomicInteger threadCounter = new AtomicInteger();
         // executor supporting task ordering, prioritize modules that have more downstream dependencies (same as the
         // build executor)
@@ -176,9 +187,50 @@ final class DependencyPrefetcher {
             logger.debug("Skipping prefetching dependencies of {}: build already started", project);
             return;
         }
+        // plugins first: the build of a project starts with resolving the plugins of the execution plan (the
+        // repository session is not decorated, same as Maven's plugin resolution)
+        prefetchPlugins(projectBuildMap.get(project).getSession().getRepositorySession(), project);
+        if (!isCancelled()) {
+            prefetchDependencies(getRepositorySession(project), project);
+        }
+    }
+
+    private void prefetchPlugins(RepositorySystemSession repositorySession, MavenProject project) {
+        for (Plugin plugin : project.getBuildPlugins()) {
+            if (isCancelled()) {
+                return;
+            }
+            if (plugin.getVersion() == null
+                || moduleKeys.contains(key(plugin.getGroupId(), plugin.getArtifactId(), plugin.getVersion()))
+                || !pluginPhaseFilter.isExecuted(plugin)
+                || !prefetchedPlugins.add(pluginKey(plugin))) {
+                continue;
+            }
+            long startNanos = System.nanoTime();
+            try {
+                // collection downloads the missing POMs (each one is locked separately)
+                DependencyNode root = repositorySystem.collectDependencies(repositorySession,
+                    createPluginCollectRequest(plugin, project, repositorySession)).getRoot();
+                // provided and test dependencies of plugins are not resolved by Maven
+                List<ArtifactRequest> missingArtifacts = getMissingArtifacts(repositorySession, root, true);
+                if (missingArtifacts.isEmpty()) {
+                    logger.debug("Plugin {} is already available locally ({}ms)", plugin.getId(),
+                        elapsedMillis(startNanos));
+                    continue;
+                }
+                resolveInBatches(repositorySession, plugin.getId(), missingArtifacts);
+                logger.debug("Prefetched {} missing artifacts of plugin {} in {}ms", missingArtifacts.size(),
+                    plugin.getId(), elapsedMillis(startNanos));
+            } catch (Exception e) {
+                // will be reported by the regular plugin resolution
+                logger.debug("Failed to prefetch plugin {}", plugin.getId(), e);
+            }
+        }
+    }
+
+    private void prefetchDependencies(RepositorySystemSession repositorySession, MavenProject project) {
         long startNanos = System.nanoTime();
         try {
-            RepositorySystemSession repositorySession = getRepositorySession(project);
             CollectRequest collectRequest = createCollectRequest(project, repositorySession);
             if (collectRequest.getDependencies().isEmpty()) {
                 logger.debug("No remote dependencies to prefetch for {}", project);
@@ -187,7 +239,7 @@ final class DependencyPrefetcher {
             logger.debug("Prefetching dependencies of {}", project);
             // collection downloads the missing POMs (each one is locked separately)
             DependencyNode root = repositorySystem.collectDependencies(repositorySession, collectRequest).getRoot();
-            List<ArtifactRequest> missingArtifacts = getMissingArtifacts(repositorySession, root);
+            List<ArtifactRequest> missingArtifacts = getMissingArtifacts(repositorySession, root, false);
             if (missingArtifacts.isEmpty()) {
                 logger.debug("Dependencies of {} are already available locally ({}ms)", project,
                     elapsedMillis(startNanos));
@@ -200,6 +252,30 @@ final class DependencyPrefetcher {
             // will be reported by the regular project dependency resolution
             logger.debug("Failed to prefetch dependencies of {}", project, e);
         }
+    }
+
+    private static CollectRequest createPluginCollectRequest(
+        Plugin plugin,
+        MavenProject project,
+        RepositorySystemSession repositorySession
+    ) {
+        ArtifactTypeRegistry typeRegistry = repositorySession.getArtifactTypeRegistry();
+        CollectRequest collectRequest = new CollectRequest();
+        collectRequest.setRoot(new Dependency(
+            new DefaultArtifact(plugin.getGroupId(), plugin.getArtifactId(), "jar", plugin.getVersion()), null));
+        for (org.apache.maven.model.Dependency dependency : plugin.getDependencies()) {
+            collectRequest.addDependency(RepositoryUtils.toDependency(dependency, typeRegistry));
+        }
+        collectRequest.setRepositories(project.getRemotePluginRepositories());
+        return collectRequest;
+    }
+
+    private static String pluginKey(Plugin plugin) {
+        StringBuilder key = new StringBuilder(plugin.getId());
+        for (org.apache.maven.model.Dependency dependency : plugin.getDependencies()) {
+            key.append(' ').append(dependency.getManagementKey()).append(':').append(dependency.getVersion());
+        }
+        return key.toString();
     }
 
     /**
@@ -225,7 +301,11 @@ final class DependencyPrefetcher {
      * a request while downloading any of them, so resolving the whole graph would block the build threads
      * resolving the same (already local) artifacts until the downloads are completed.
      */
-    private List<ArtifactRequest> getMissingArtifacts(RepositorySystemSession repositorySession, DependencyNode root) {
+    private List<ArtifactRequest> getMissingArtifacts(
+        RepositorySystemSession repositorySession,
+        DependencyNode root,
+        boolean excludeProvidedAndTest
+    ) {
         LocalRepositoryManager localRepositoryManager = repositorySession.getLocalRepositoryManager();
         WorkspaceReader workspaceReader = repositorySession.getWorkspaceReader();
         Map<String, ArtifactRequest> missingArtifacts = new LinkedHashMap<>();
@@ -243,6 +323,8 @@ final class DependencyPrefetcher {
             Artifact artifact = node.getArtifact();
             Dependency dependency = node.getDependency();
             if (artifact == null || dependency == null || "system".equals(dependency.getScope())
+                || excludeProvidedAndTest
+                && ("provided".equals(dependency.getScope()) || "test".equals(dependency.getScope()))
                 || isModuleArtifact(artifact)
                 || missingArtifacts.containsKey(artifact.toString())
                 || (workspaceReader != null && workspaceReader.findArtifact(artifact) != null)) {
@@ -260,7 +342,7 @@ final class DependencyPrefetcher {
 
     private void resolveInBatches(
         RepositorySystemSession repositorySession,
-        MavenProject project,
+        Object subject,
         List<ArtifactRequest> artifactRequests
     ) {
         // small batches limit the set of artifacts locked at once, the artifacts of a batch are downloaded in
@@ -273,7 +355,7 @@ final class DependencyPrefetcher {
                 repositorySystem.resolveArtifacts(repositorySession, batch);
             } catch (ArtifactResolutionException e) {
                 // will be reported by the regular project dependency resolution
-                logger.debug("Failed to prefetch some artifacts of {}", project, e);
+                logger.debug("Failed to prefetch some artifacts of {}", subject, e);
             }
         }
     }

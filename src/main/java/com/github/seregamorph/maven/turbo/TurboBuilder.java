@@ -21,6 +21,7 @@ import javax.inject.Inject;
 import javax.inject.Named;
 import javax.inject.Singleton;
 import org.apache.maven.execution.MavenSession;
+import org.apache.maven.lifecycle.DefaultLifecycles;
 import org.apache.maven.lifecycle.internal.BuildThreadFactory;
 import org.apache.maven.lifecycle.internal.LifecycleModuleBuilder;
 import org.apache.maven.lifecycle.internal.ProjectBuildList;
@@ -57,16 +58,19 @@ public class TurboBuilder implements Builder {
     private final LifecycleModuleBuilder lifecycleModuleBuilder;
     private final RepositorySystem repositorySystem;
     private final List<RepositorySessionDecorator> repositorySessionDecorators;
+    private final DefaultLifecycles defaultLifecycles;
 
     @Inject
     public TurboBuilder(
         LifecycleModuleBuilder lifecycleModuleBuilder,
         RepositorySystem repositorySystem,
-        List<RepositorySessionDecorator> repositorySessionDecorators
+        List<RepositorySessionDecorator> repositorySessionDecorators,
+        DefaultLifecycles defaultLifecycles
     ) {
         this.lifecycleModuleBuilder = lifecycleModuleBuilder;
         this.repositorySystem = repositorySystem;
         this.repositorySessionDecorators = repositorySessionDecorators;
+        this.defaultLifecycles = defaultLifecycles;
     }
 
     static boolean isTurboBuilder(MavenSession session) {
@@ -151,6 +155,7 @@ public class TurboBuilder implements Builder {
                 ? rootSession.getProjects() : rootSession.getAllProjects();
             prefetcher = new DependencyPrefetcher(repositorySystem, repositorySessionDecorators, allProjects,
                 rootSession.getProjectDependencyGraph(), loadDepsAheadGraph, projectBuildMap,
+                PluginPhaseFilter.of(defaultLifecycles, taskSegment),
                 config.getLoadDepsAheadThreads());
         }
         try {
