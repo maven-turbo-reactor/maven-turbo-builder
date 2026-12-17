@@ -111,7 +111,7 @@ public class TurboBuilder implements Builder {
         SignalingExecutorCompletionService service = new SignalingExecutorCompletionService(executor);
         TurboBuilderConfig config = TurboBuilderConfig.fromSession(session);
         if (config.isLoadDepsAhead()) {
-            logger.info("TurboBuilder will load remote dependencies of modules ahead using {} threads",
+            logger.info("TurboBuilder will load remote dependencies and build plugins of modules ahead using {} threads",
                 config.getLoadDepsAheadThreads());
         }
 
